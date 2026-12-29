@@ -273,25 +273,6 @@ def _merge_named_ray_remote_args(
     return ray_remote_args
 
 
-def _nan_to_null(
-    arr: Union["pyarrow.Array", "pyarrow.ChunkedArray"],
-) -> Union["pyarrow.Array", "pyarrow.ChunkedArray"]:
-    """Replace NaN with null in a floating-point column, for ``Dataset.fillna``.
-
-    Args:
-        arr: The column.
-
-    Returns:
-        The column with NaN replaced by null, or ``arr`` if it isn't floating-point.
-    """
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    if not pa.types.is_floating(arr.type):
-        return arr
-    return pc.if_else(pc.is_nan(arr), pa.scalar(None, arr.type), arr)
-
-
 @PublicAPI
 class Dataset:
     """A Dataset is a distributed data collection for data loading and processing.
@@ -2394,7 +2375,7 @@ class Dataset:
         ):
             raise ValueError(f"thresh must be a non-negative integer, got {thresh!r}.")
 
-        columns = self._columns_to_check(subset)
+        columns = self._na_columns(subset, "subset")
         if not columns:
             return self
         is_missing = _create_pyarrow_compute_udf(
@@ -2429,7 +2410,9 @@ class Dataset:
         filling it with ``0.5`` makes it ``float64``. A fill value of another
         kind, such as a number for a string column, raises an error, where
         pandas stores the value in an ``object`` column and PySpark skips the
-        column.
+        column. If Ray Data knows the schema, that error is a ``ValueError``
+        from this call. Otherwise it comes when the dataset runs, as a
+        ``UserCodeException`` caused by pyarrow's ``ArrowNotImplementedError``.
 
         Examples:
             >>> import ray
@@ -2457,14 +2440,14 @@ class Dataset:
             A new dataset with the missing values replaced.
 
         Raises:
-            ValueError: If a fill value is ``None`` or can't fill its column, or
-                if ``subset`` is set with a dict ``value``. Also if the columns
-                to fill are empty, repeat, or aren't in the dataset. Ray Data
-                checks the fill values against the column types here if it
-                knows the schema, and otherwise when the dataset runs.
+            ValueError: If a fill value is ``None``, or if ``subset`` is set with
+                a dict ``value``. Also if the columns to fill are empty or
+                repeat, or if the schema is known and a column is missing or a
+                fill value can't fill its column.
         """
         import pyarrow as pa
 
+        from ray.data._internal.arrow_aggregation import _nan_to_null
         from ray.data._internal.planner.plan_expression.expression_evaluator import (
             eval_expr,
         )
@@ -2477,9 +2460,9 @@ class Dataset:
                     "the columns to fill."
                 )
             values = dict(value)
-            columns = self._columns_to_check(list(values))
+            columns = self._na_columns(list(values), "value")
         else:
-            columns = self._columns_to_check(subset)
+            columns = self._na_columns(subset, "subset")
             values = dict.fromkeys(columns, value)
         if not columns:
             return self
@@ -2503,34 +2486,33 @@ class Dataset:
                     ) from e
         return self.with_columns(exprs)
 
-    def _columns_to_check(self, subset: Optional[Union[str, List[str]]]) -> List[str]:
+    def _na_columns(
+        self, columns: Optional[Union[str, List[str]]], arg_name: str
+    ) -> List[str]:
         """Return the columns that ``dropna`` and ``fillna`` act on.
 
         Args:
-            subset: A column name, a list of column names, or ``None`` for every
-                column.
+            columns: A column name, a list of column names, or ``None`` for
+                every column.
+            arg_name: The argument ``columns`` came from, for error messages.
 
         Returns:
-            The column names, or an empty list if ``subset`` is ``None`` and the
-            dataset has no schema because it has no blocks.
+            The column names, or an empty list if ``columns`` is ``None`` and
+            the dataset has no schema because it has no blocks.
         """
-        if subset is None:
+        if columns is None:
             return self.columns() or []
 
-        columns = [subset] if isinstance(subset, str) else list(subset)
-        if not columns:
-            raise ValueError("Name at least one column.")
-        if len(set(columns)) != len(columns):
-            raise ValueError(f"A column is repeated in {columns}.")
-        # Check names against the schema only if it's known without running the
-        # dataset. Otherwise, a missing column fails when the dataset runs.
-        known = self.columns(fetch_if_missing=False)
-        unknown = [c for c in columns if known is not None and c not in known]
-        if unknown:
-            raise ValueError(
-                f"Columns {unknown} aren't in the dataset. Its columns are {known}."
-            )
-        return columns
+        sort_key = SortKey(columns)
+        names = sort_key.get_columns()
+        if not names:
+            raise ValueError(f"{arg_name} must name at least one column.")
+        if len(set(names)) != len(names):
+            raise ValueError(f"{arg_name} repeats a column: {names}.")
+        # A no-op if the schema isn't known without running the dataset. Then a
+        # missing column fails when the dataset runs.
+        sort_key.validate_schema(self.schema(fetch_if_missing=False))
+        return names
 
     @PublicAPI(api_group=SSR_API_GROUP)
     def repartition(

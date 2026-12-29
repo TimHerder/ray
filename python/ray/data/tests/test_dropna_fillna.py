@@ -89,9 +89,11 @@ def test_dropna_without_blocks(ray_start_regular_shared):
     [
         pytest.param({"how": "some"}, "how must be", id="bad_how"),
         pytest.param({"thresh": -1}, "thresh must be", id="negative_thresh"),
-        pytest.param({"subset": []}, "at least one column", id="empty_subset"),
-        pytest.param({"subset": ["x", "x"]}, "is repeated", id="repeated"),
-        pytest.param({"subset": ["missing"]}, r"\['missing'\] aren't", id="unknown"),
+        pytest.param({"subset": []}, "subset must name at least", id="empty_subset"),
+        pytest.param({"subset": ["x", "x"]}, "subset repeats a column", id="repeated"),
+        pytest.param(
+            {"subset": ["missing"]}, "'missing', but there's no such", id="unknown"
+        ),
     ],
 )
 def test_dropna_invalid_arguments(ray_start_regular_shared, kwargs, match):
@@ -181,8 +183,10 @@ def test_fillna_without_blocks(ray_start_regular_shared):
         pytest.param([0], {}, "Can't fill column 's' of type string", id="type"),
         pytest.param([None], {"subset": "x"}, "non-null fill value", id="none"),
         pytest.param([{"x": 0}], {"subset": "x"}, "Pass subset only", id="dict_subset"),
-        pytest.param([{"missing": 0}], {}, r"\['missing'\] aren't", id="unknown"),
-        pytest.param([{}], {}, "at least one column", id="empty_dict"),
+        pytest.param(
+            [{"missing": 0}], {}, "'missing', but there's no such", id="unknown"
+        ),
+        pytest.param([{}], {}, "value must name at least", id="empty_dict"),
     ],
 )
 def test_fillna_invalid_arguments(ray_start_regular_shared, args, kwargs, match):
